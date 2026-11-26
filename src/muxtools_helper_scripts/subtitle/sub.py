@@ -107,7 +107,7 @@ def replace_text_in_subfile(file:PathLike, old:str, new:str) -> None:
         doc.dump_file(f)
 
 
-def fix_dialog_signs(subfile:SubFile, sign_actors = ("sign", "On-screen", "title", "Text", "OS", "Caption"), dialog_styles = ("default", "main", "bottomcenter", "on top"), min_override_tags:int=2) -> SubFile:
+def fix_dialog_signs(subfile:SubFile, sign_actors = ("sign", "On-screen", "title", "Text", "OS", "Caption"), dialog_styles = ("default", "main", "bottomcenter", "on top"), min_override_tags:int=2, print_heuristics:bool=True) -> SubFile:
     """
     Move signs that were authored using a dialog style onto their own dedicated style,
     without changing how they look.
@@ -122,7 +122,7 @@ def fix_dialog_signs(subfile:SubFile, sign_actors = ("sign", "On-screen", "title
     doc = subfile._read_doc()
     lines:LINES = doc.events
     for line in lines:
-        if detect_sign(line, styles=dialog_styles, actors=sign_actors, min_override_tags=min_override_tags):
+        if detect_sign(line, styles=dialog_styles, actors=sign_actors, min_override_tags=min_override_tags, print_detections=print_heuristics):
             style = get_style(subfile, line.style)
             try:
                 line.style = style_map[style.name].name
@@ -140,7 +140,7 @@ def fix_dialog_signs(subfile:SubFile, sign_actors = ("sign", "On-screen", "title
     return subfile
 
 
-def detect_sign(line: _Line, styles: list[str] | str | None = None, actors: list[str] | str | None = None, min_override_tags: int = 2) -> bool:
+def detect_sign(line: _Line, styles: list[str] | str | None = None, actors: list[str] | str | None = None, min_override_tags: int = 2, print_detections: bool = False) -> bool:
     r"""
     Heuristically detect whether a line is a "sign" (styled/positioned text rather than
     ordinary dialogue), based on its actor name and/or number of override tags.
@@ -174,9 +174,16 @@ def detect_sign(line: _Line, styles: list[str] | str | None = None, actors: list
     if styles and not (any(style.casefold() in line.style.casefold() for style in styles)):
         return False
     if actors and (line.name.casefold() in [actor.casefold() for actor in actors]):
+        if print_detections:
+            info(f"Line with style {line.style} passed heuristics:\n{line.text}", detect_sign)
         return True
 
-    return count_override_tags(line) >= min_override_tags
+    if count_override_tags(line) >= min_override_tags:
+        if print_detections:
+            info(f"Line with style {line.style} passed heuristics:\n{line.text}", detect_sign)
+        return True
+
+    return False
 
 
 def count_override_tags(line:_Line, ignore:tuple[str]=('b', 'i')) -> int:
