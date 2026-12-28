@@ -5,10 +5,13 @@ from datetime import timedelta
 from fractions import Fraction
 
 from ass_tag_analyzer import AssValidTagItalic, ass_item_to_text, parse_line
+from muxtools import TimeScale, TimeType, resolve_timesource_and_scale
 from muxtools.subtitle.basesub import _Line
 from muxtools.subtitle.sub import LINES
+from muxtools.utils.types import TimeScaleT, TimeSourceT
+from muxtools.utils.convert import timedelta_to_frame
 
-__all__ = ["change_style_for_actor", "fix_missing_glyphs", "remove_credits", "replace_font_for_glyphs", "replace_style", "replace_substr", "strip_weird_unicode", "swap_italic_tags", "trim_subs", "unfuck_bd_dx"]
+__all__ = ["change_style_for_actor", "fix_missing_glyphs", "remove_credits", "replace_font_for_glyphs", "replace_full_width_chars", "replace_style", "replace_substr", "strip_weird_unicode", "swap_italic_tags", "trim_subs", "unfuck_bd_dx"]
 
 
 def _replace_style_with_tag(line:_Line, style:str, tag:str, exact:bool, default_style:str="Default") -> None:
@@ -100,56 +103,127 @@ def remove_credits(lines:LINES) -> LINES:
     return lines
 
 
-def strip_weird_unicode(lines:LINES) -> LINES:
-    unicode_list = [u"\u200e", u"\u200b", u"\u05B9", u"\u202d", u"\ufeff", u"\u202a",
-                    u"\uFE0E", u"\uFE0F"]  # Emoji variation selector (shouldn't be stripped if the font supports it; CR uses these with fonts that don't)
-    replace_list = [(u"\u2011", '-'),
-                    (u"\uFF01", "!"),
-                    (u"\u3000", r"\h\h\h")  # needs fact check (tested on Times New Roman Bold)
-                    ]
+def strip_weird_unicode(lines: LINES) -> LINES:
+    """Remove or replace problematic Unicode characters, modifying lines in place."""
+    _UNICODE_CLEANUP_TABLE = str.maketrans({
+        # Invisible characters to remove
+        "\u200b": None,  # zero width space
+        "\u200e": None,  # left-to-right mark
+        "\u202a": None,  # left-to-right embedding
+        "\u202d": None,  # left-to-right override
+        "\ufeff": None,  # byte order mark / zero width no-break space
+
+        # Variation selectors. These shouldn't be stripped if the font supports them;
+        # CR uses them with fonts that don't.
+        "\ufe0e": None,  # text presentation
+        "\ufe0f": None,  # emoji presentation
+
+        # Replacements
+        "\u2011": "-",       # non-breaking hyphen
+        "\u3000": r"\h\h\h", # ideographic space; needs fact check (tested on Times New Roman Bold)
+    })
     for line in lines:
-        for unicode in unicode_list:
-            line.text = line.text.replace(unicode, "")
-        for unicode, replacement in replace_list:
-            line.text = line.text.replace(unicode, replacement)
+        line.text = line.text.translate(_UNICODE_CLEANUP_TABLE)
     return lines
 
 
-def replace_font_for_glyphs(glyphs:list[str]|str, replacement_font:str, styles:list[str]|None=None) -> Callable[[LINES], LINES]:
+def replace_full_width_chars(lines: LINES) -> LINES:
+    # Full-width ASCII -> regular ASCII
+    table = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)}
+
+    # These would become ASS override syntax, so leave them full-width
+    for char in "＼｛｝":
+        del table[ord(char)]
+
+    for line in lines:
+        line.text = line.text.translate(table)
+    return lines
+
+
+# def replace_font_for_glyphs(glyphs:list[str]|str, replacement_font:str, styles:list[str]|None=None) -> Callable[[LINES], LINES]:
+#     r"""
+#     Replaces the font of glyphs.
+#     After the glyph the font is set back to the last \fn tag or style default if it's not present.
+    
+#     Returns a function usable with .manipulate_lines().
+    
+#     Args:
+#         glyphs (list[str]): The glyphs that need a different font.
+#         replacement_font (str): The font that includes the glyph(s).
+#         style (list[str] | None): Only replace fonts of a specific style. Set to None to ignore styles.
+#     """
+#     if isinstance(glyphs, str):
+#         glyphs = list(glyphs)
+#     fn_pattern = re.compile(r'\\fn([^\\}]+)(?=[\\}])')  # this is supposed to find \fnFont that ends with '\' or '}'. Include this? ')'
+#     def _replace_font_for_glyph(lines:LINES) -> LINES:
+#         for line in lines:
+#             for glyph in glyphs:
+#                 if glyph in line.text:
+#                     if not styles or (line.style.casefold() in [style.casefold() for style in styles]):
+#                         replaced_text = ""
+#                         end_text = ""
+#                         prev_find = 0
+#                         for glyph_match in re.finditer(glyph, line.text):
+#                             pos = glyph_match.start()
+#                             before = line.text[:pos]
+#                             fn_matches = fn_pattern.findall(before)
+#                             last_fn = fn_matches[-1] if fn_matches else ""
+#                             replaced_text += line.text[prev_find:pos] + fr"{{\fn{replacement_font}}}{glyph}{{\fn{last_fn}}}"
+#                             end_text = line.text[pos+1:]
+#                             prev_find = pos + 1
+#                         line.text = replaced_text + end_text
+#                         # line.text = line.text.replace(glyph, fr"{{\fn{replacement_font}}}{glyph}{{\fn}}")
+#         return lines
+#     return _replace_font_for_glyph
+
+
+def replace_font_for_glyphs(
+    glyphs: list[str] | str,
+    replacement_font: str,
+    styles: list[str] | None = None,
+) -> Callable[[LINES], LINES]:
     r"""
     Replaces the font of glyphs.
-    After the glyph the font is set back to the last \fn tag or style default if it's not present.
-    
+    After each run of glyphs, the font is set back to the last \fn tag,
+    or to the style default if there is none or \r came after it.
+
     Returns a function usable with .manipulate_lines().
-    
+
     Args:
-        glyphs (list[str]): The glyphs that need a different font.
-        replacement_font (str): The font that includes the glyph(s).
-        style (list[str] | None): Only replace fonts of a specific style. Set to None to ignore styles.
+        glyphs: The glyphs that need a different font.
+        replacement_font: The font that includes the glyph(s).
+        styles: Only replace fonts in these styles. None or empty means all styles.
     """
-    if isinstance(glyphs, str):
-        glyphs = list(glyphs)
-    fn_pattern = re.compile(r'\\fn([^\\}]+)(?=[\\}])')  # this is supposed to find \fnFont that ends with '\' or '}'. Include this? ')'
-    def _replace_font_for_glyph(lines:LINES) -> LINES:
+    # Longest first, so multi-codepoint glyphs win over their prefixes
+    alternatives = "|".join(map(re.escape, sorted(filter(None, glyphs), key=len, reverse=True)))
+    # Group 1: override blocks and escapes (never altered). Group 2: a run of glyphs.
+    token_pattern = re.compile(rf"(\{{[^}}]*\}}|\\[Nnh])|((?:{alternatives})+)")
+    font_tag_pattern = re.compile(r"\\(?:fn([^\\}]*)|r[^\\}]*)")
+    wanted_styles = {style.casefold() for style in styles or []}
+
+    def _replace_in_text(text: str) -> str:
+        current_font = ""  # empty \fn restores the style default
+
+        def _handle_token(match: re.Match) -> str:
+            nonlocal current_font
+            skipped, run = match.groups()
+            if run:
+                return f"{{\\fn{replacement_font}}}{run}{{\\fn{current_font}}}"
+            for tag in font_tag_pattern.finditer(skipped):
+                current_font = tag.group(1) or ""
+            return skipped
+
+        return token_pattern.sub(_handle_token, text)
+
+    def _replace_font_for_glyphs(lines: LINES) -> LINES:
+        if not alternatives:
+            return lines
         for line in lines:
-            for glyph in glyphs:
-                if glyph in line.text:
-                    if not styles or (line.style.casefold() in [style.casefold() for style in styles]):
-                        replaced_text = ""
-                        end_text = ""
-                        prev_find = 0
-                        for glyph_match in re.finditer(glyph, line.text):
-                            pos = glyph_match.start()
-                            before = line.text[:pos]
-                            fn_matches = fn_pattern.findall(before)
-                            last_fn = fn_matches[-1] if fn_matches else ""
-                            replaced_text += line.text[prev_find:pos] + fr"{{\fn{replacement_font}}}{glyph}{{\fn{last_fn}}}"
-                            end_text = line.text[pos+1:]
-                            prev_find = pos + 1
-                        line.text = replaced_text + end_text
-                        # line.text = line.text.replace(glyph, fr"{{\fn{replacement_font}}}{glyph}{{\fn}}")
+            if not wanted_styles or line.style.casefold() in wanted_styles:
+                line.text = _replace_in_text(line.text)
         return lines
-    return _replace_font_for_glyph
+
+    return _replace_font_for_glyphs
 
 
 def fix_missing_glyphs(lines:LINES) -> LINES:
@@ -169,6 +243,14 @@ def fix_missing_glyphs(lines:LINES) -> LINES:
               ('」', "Yu Gothic UI Semibold"),
               ('♥', "Segoe UI Symbol"), #❤︎
               ('♡', "Segoe UI Symbol"),
+              ('Ⅱ', "Arial Unicode MS"),
+              ('→', "Segoe UI Symbol"),
+              ('←', "Segoe UI Symbol"),
+              ('❗️', "Segoe UI Emoji"),
+              ('❓️', "Segoe UI Emoji"),
+              ('✋️', "Segoe UI Emoji"),
+              ('⛳️', "Segoe UI Emoji"),
+              ('♨️', "Segoe UI Emoji"),
               ]  # add glyphs here
     for glyph, font in glyphs:
         lines = replace_font_for_glyphs(glyphs=glyph, replacement_font=font)(lines)
@@ -231,33 +313,51 @@ def change_style_for_actor(actor:str|list[str], old_style:str|list[str]|None, ne
     return _change_style_for_actor
 
 
-def trim_subs(lower_bound:int|None=None, upper_bound:int|None=None, framerate:Fraction|float = Fraction(24000, 1001)) -> Callable[[LINES], LINES]:
+def trim_subs(
+    lower_bound: int | None = None,
+    upper_bound: int | None = None,
+    timesource: TimeSourceT = Fraction(24000, 1001),
+    timescale: TimeScaleT = TimeScale.MKV,
+) -> Callable[[LINES], LINES]:
     """
-    Trim subtitles. Removes lines that are outside the bounds.
-    Trims lines that extend past it.
-    
+    Trim subtitles to a frame range.
+    Removes lines entirely outside the bounds and clamps lines that extend past them.
+
+    Args:
+        lower_bound: First frame to keep, or None for no lower limit.
+        upper_bound: Last frame to keep, or None for no upper limit.
+
     Returns a function usable with .manipulate_lines().
     """
-    #TODO look at timesource and timescale
-    lower_bound = timedelta(seconds=float(lower_bound / framerate)) if lower_bound else None
-    upper_bound = timedelta(seconds=float(upper_bound / framerate)) if upper_bound else None
+    if lower_bound is not None and upper_bound is not None and lower_bound > upper_bound:
+        raise ValueError(f"lower_bound ({lower_bound}) is greater than upper_bound ({upper_bound})")
 
-    def _trim_subs(lines:LINES) -> LINES:
-        removed_lines = []
+    resolved_ts = resolve_timesource_and_scale(timesource, timescale, caller=trim_subs)
+
+    def to_delta(frame: int | None, time_type: TimeType) -> timedelta | None:
+        if frame is None:
+            return None
+        return timedelta(milliseconds=resolved_ts.frame_to_time(frame, time_type, 2, True) * 10)
+
+    start = to_delta(lower_bound, TimeType.START)
+    end = to_delta(upper_bound, TimeType.END)
+
+    def _trim_subs(lines: LINES) -> LINES:
+        kept = []
         for line in lines:
-            if upper_bound and ((line.start - upper_bound) > timedelta()):
-                removed_lines.append(line)
-            if lower_bound and ((lower_bound - line.end) > timedelta()):
-                removed_lines.append(line)
-        for line in removed_lines:
-            lines.remove(line)
-        # combining both loops would be better
-        for line in lines:
-            if upper_bound and ((line.end - upper_bound) > timedelta()):
-                line.end = upper_bound + timedelta(milliseconds=float(1000/framerate/2))
-            if lower_bound and ((lower_bound - line.start) > timedelta()):
-                line.start = lower_bound - timedelta(milliseconds=float(1000/framerate/2))
+            if start is not None:
+                if line.end <= start:
+                    continue
+                line.start = max(line.start, start)
+            if end is not None:
+                if line.start >= end:
+                    continue
+                line.end = min(line.end, end)
+            kept.append(line)
+
+        lines[:] = kept
         return lines
+
     return _trim_subs
 
 
