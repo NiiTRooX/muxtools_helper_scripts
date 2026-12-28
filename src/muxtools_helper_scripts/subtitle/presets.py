@@ -119,7 +119,7 @@ NOTO_SEMI_PRESET = [noto_semi_default, *get_complimenting_styles(noto_default)]
 
 jpn_default = Style(
     name="Default",
-    fontname="Noto Sans JP",
+    fontname="Noto Sans JP Medium",
     fontsize=75.0,
     outline=3.6,
     shadow=1.5,
@@ -133,7 +133,7 @@ JPN_PRESET = [jpn_default, *get_complimenting_styles(jpn_default)]
 
 kor_default = Style(
     name="Default",
-    fontname="Noto Sans KR",
+    fontname="Noto Sans KR Medium",
     fontsize=75.0,
     outline=3.6,
     shadow=1.5,
